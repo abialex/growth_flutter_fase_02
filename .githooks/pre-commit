@@ -1,0 +1,168 @@
+#!/bin/bash
+
+# Raíz del worktree
+WORKTREE_ROOT=$(git rev-parse --show-toplevel)
+REVIEWS_DIR="$WORKTREE_ROOT/.claude/dart_reviews"
+TIMESTAMP=$(date '+%Y-%m-%d_%H%M')
+REPORT_FILE="$REVIEWS_DIR/review_${TIMESTAMP}.md"
+COMMIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+
+# Detectar comando dart: usa fvm si hay configuración, si no usa dart directo
+if [ -f "$WORKTREE_ROOT/.fvmrc" ] || [ -f "$WORKTREE_ROOT/.fvm/fvm_config.json" ]; then
+  DART_CMD="fvm dart"
+else
+  DART_CMD="dart"
+fi
+
+# En Windows (Git Bash) las rutas absolutas pueden necesitar conversión
+OS_TYPE=$(uname -s 2>/dev/null || echo "Windows")
+if echo "$OS_TYPE" | grep -qi "mingw\|cygwin\|msys"; then
+  normalize_path() { cygpath -w "$1" 2>/dev/null || echo "$1"; }
+else
+  normalize_path() { echo "$1"; }
+fi
+
+# Obtener archivos .dart staged (excluir generados)
+DART_FILES=$(git diff --cached --name-only --diff-filter=ACM \
+  | grep '\.dart$' \
+  | grep -v '\.freezed\.dart$' \
+  | grep -v '\.g\.dart$')
+
+if [ -z "$DART_FILES" ]; then
+  exit 0
+fi
+
+echo "[CodeReview] Analizando archivos Dart con $DART_CMD analyze..."
+
+mkdir -p "$REVIEWS_DIR"
+
+FILES_COUNT=$(echo "$DART_FILES" | wc -l | tr -d ' ')
+TOTAL_ERRORS=0
+TOTAL_WARNINGS=0
+TOTAL_INFO=0
+FILES_WITH_ISSUES=0
+FILES_CLEAN=0
+
+# Cabecera del reporte
+{
+  echo "# Code Review — ${TIMESTAMP//_/ }"
+  echo ""
+  echo "**Branch:** $COMMIT_BRANCH"
+  echo "**Archivos analizados:** $FILES_COUNT"
+  echo ""
+  echo "---"
+  echo ""
+} > "$REPORT_FILE"
+
+# Iterar sobre cada archivo y correr dart analyze
+while IFS= read -r file; do
+  echo "[CodeReview] $DART_CMD analyze $file"
+
+  # --format machine: INFO|LINT|rule|file|line|col|message
+  RESULT=$($DART_CMD analyze --format machine "$(normalize_path "$WORKTREE_ROOT/$file")" 2>&1)
+
+  # Separar por severidad — formato machine: SEVERITY|TYPE|rule|file|line|col|message
+  ERRORS=$(echo "$RESULT"   | grep -E '^ERROR\|'   || true)
+  WARNINGS=$(echo "$RESULT" | grep -E '^WARNING\|' || true)
+  INFOS=$(echo "$RESULT"    | grep -E '^INFO\|'    || true)
+
+  ERROR_COUNT=0;   [ -n "$ERRORS" ]   && ERROR_COUNT=$(echo "$ERRORS"   | wc -l | tr -d ' ')
+  WARNING_COUNT=0; [ -n "$WARNINGS" ] && WARNING_COUNT=$(echo "$WARNINGS" | wc -l | tr -d ' ')
+  INFO_COUNT=0;    [ -n "$INFOS" ]    && INFO_COUNT=$(echo "$INFOS"    | wc -l | tr -d ' ')
+
+  TOTAL_ERRORS=$((TOTAL_ERRORS + ERROR_COUNT))
+  TOTAL_WARNINGS=$((TOTAL_WARNINGS + WARNING_COUNT))
+  TOTAL_INFO=$((TOTAL_INFO + INFO_COUNT))
+
+  {
+    echo "## \`$file\`"
+    echo ""
+  } >> "$REPORT_FILE"
+
+  if [ "$ERROR_COUNT" -eq 0 ] && [ "$WARNING_COUNT" -eq 0 ] && [ "$INFO_COUNT" -eq 0 ]; then
+    FILES_CLEAN=$((FILES_CLEAN + 1))
+    echo "Sin issues." >> "$REPORT_FILE"
+  else
+    [ $((ERROR_COUNT + WARNING_COUNT)) -gt 0 ] && FILES_WITH_ISSUES=$((FILES_WITH_ISSUES + 1))
+
+    # ERRORS — rojo
+    if [ -n "$ERRORS" ]; then
+      {
+        echo "#### 🔴 Errors ($ERROR_COUNT)"
+        echo ""
+        while IFS='|' read -r _sev _type rule _file line col message; do
+          [ -n "$rule" ] && echo "- \`${line}:${col}\` ${message} — \`${rule}\`"
+        done <<< "$ERRORS"
+        echo ""
+      } >> "$REPORT_FILE"
+    fi
+
+    # WARNINGS — amarillo
+    if [ -n "$WARNINGS" ]; then
+      {
+        echo "#### 🟡 Warnings ($WARNING_COUNT)"
+        echo ""
+        while IFS='|' read -r _sev _type rule _file line col message; do
+          [ -n "$rule" ] && echo "- \`${line}:${col}\` ${message} — \`${rule}\`"
+        done <<< "$WARNINGS"
+        echo ""
+      } >> "$REPORT_FILE"
+    fi
+
+    # INFO — azul
+    if [ -n "$INFOS" ]; then
+      {
+        echo "#### 🔵 Info ($INFO_COUNT) — no bloquean el commit"
+        echo ""
+        while IFS='|' read -r _sev _type rule _file line col message; do
+          [ -n "$rule" ] && echo "- \`${line}:${col}\` ${message} — \`${rule}\`"
+        done <<< "$INFOS"
+        echo ""
+      } >> "$REPORT_FILE"
+    fi
+  fi
+
+  {
+    echo "**Errors: $ERROR_COUNT | Warnings: $WARNING_COUNT | Info: $INFO_COUNT**"
+    echo ""
+    echo "---"
+    echo ""
+  } >> "$REPORT_FILE"
+
+done <<< "$DART_FILES"
+
+# Sección de resumen
+{
+  echo "## Resumen"
+  echo ""
+  echo "| Archivos | Con issues | Sin issues | Errors | Warnings | Info |"
+  echo "|---|---|---|---|---|---|"
+  echo "| $FILES_COUNT | $FILES_WITH_ISSUES | $FILES_CLEAN | $TOTAL_ERRORS | $TOTAL_WARNINGS | $TOTAL_INFO |"
+  echo ""
+  echo "> Generado por pre-commit hook con \`$DART_CMD analyze\`."
+  echo ""
+} >> "$REPORT_FILE"
+
+# Veredicto final
+TOTAL_BLOCKING=$((TOTAL_ERRORS + TOTAL_WARNINGS))
+
+if [ "$TOTAL_BLOCKING" -gt 0 ]; then
+  echo "VERDICT: FAIL" >> "$REPORT_FILE"
+
+  echo ""
+  echo "[CodeReview] $TOTAL_ERRORS error(s) y $TOTAL_WARNINGS warning(s) en $FILES_WITH_ISSUES archivo(s). Commit bloqueado."
+  echo ""
+  echo "Reporte en: $REPORT_FILE"
+  echo ""
+  echo "Opciones:"
+  echo "  1. Corrige los issues segun el reporte."
+  echo "  2. Ejecuta /clean-code en Claude Code para correcciones automaticas."
+  echo "  3. Vuelve a ejecutar git commit."
+  exit 1
+else
+  echo "VERDICT: PASS" >> "$REPORT_FILE"
+
+  echo ""
+  echo "[CodeReview] Codigo limpio. Commit permitido."
+  exit 0
+fi
